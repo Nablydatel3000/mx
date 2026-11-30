@@ -8,6 +8,7 @@ import time
 from . import api
 from .models import DataError,UTC,instant,iso,number
 from .operations import atomic_json
+from .live_storage import fetch_history,require_space,space,StorageLow
 
 TEMPORARY_HTTP={408,429,500,502,503,504}
 TEMPORARY_NETWORK={'transport_or_request_error','timeout','dns_error','network_error',
@@ -70,6 +71,7 @@ class RecoveryLoop:
         self.sleep=sleep or time.sleep;self.jitter=jitter or random.uniform;self.log=log
         self.previous=None;self.last_history=None;self.history_fresh=False;self.last_ops=None
         self.recovering=True;self.failures=0;self.had_outage=False
+        self.had_storage_wait=False
 
     def required(self):
         retries=getattr(self.broker,'retries',None)
@@ -88,10 +90,10 @@ class RecoveryLoop:
         now=self.clock()
         if force or self.last_history is None or (now-self.last_history).total_seconds()>=60:
             instrument=self.broker.read.instrument(live.UID)
-            folder=self.controls.state/'history'/now.strftime('%Y%m%dT%H%M%S_%fZ')
-            snapshot=live.download_daily(self.broker.read,instrument,instant(self.store.meta()['source_from']),now,
-                folder,previous=self.previous,make_template=False,clock=self.clock)
-            self.check();self.history_fresh=self.engine.ingest(snapshot)
+            require_space(self.controls.state)
+            snapshot=fetch_history(self.broker.read,instrument,instant(self.store.meta()['source_from']),now,
+                previous=self.previous,clock=self.clock)
+            self.check();require_space(self.controls.state);self.history_fresh=self.engine.ingest(snapshot)
             self.previous=snapshot;self.last_history=now
         return self.history_fresh and self.engine.latest_age(self.clock())
 
@@ -100,6 +102,7 @@ class RecoveryLoop:
         self.check()
         # Re-run the existing full SQLite semantics and external highwater checks.
         live.Store(self.store.path,live.fingerprint(self.controls.config),instant(self.store.meta()['source_from']),self.clock())
+        if hasattr(self.store,'trim_diagnostics'):self.store.trim_diagnostics()
         marker=json.loads((self.controls.state/'LEDGER_INITIALIZED.json').read_text())
         if marker.get('ledger_id')!=self.store.meta()['ledger_id']:raise DataError('Recovery initialized marker mismatch')
         if any(r['status'] in ('UNKNOWN','SENDING') for r in self.store.orders()):
@@ -128,6 +131,8 @@ class RecoveryLoop:
         if retries is not None:retries.required=False
         self.recovering=False;self.failures=0
         if self.had_outage:self.log('API_CONNECTION_RECONCILED',position=self.store.position())
+        if self.had_storage_wait:self.log('STORAGE_RECOVERY_RECONCILED',position=self.store.position())
+        self.had_storage_wait=False
         self.had_outage=False
         return 'RECONCILED'
 
@@ -135,6 +140,7 @@ class RecoveryLoop:
         self.check()
         if self.store.meta()['halt']:return 'HALTED'
         if not self.controls.permitted():return self.engine.step(False)
+        require_space(self.controls.state)
         if self.recovering or self.required():
             event=self.barrier()
             if event!='RECONCILED':return event
@@ -159,6 +165,10 @@ class RecoveryLoop:
     def run(self,once=False):
         while True:
             try:event=self.cycle()
+            except StorageLow:
+                event='WAIT_STORAGE';self.had_storage_wait=True
+                self.recovering=True;self.history_fresh=False;self.last_history=None;self.failures+=1
+                self.log('STORAGE_RESERVE_LOW',**space(self.controls.state))
             except api.APIError as exc:
                 if not transient_read(exc) or self.store.meta()['halt'] or any(r['status'] in ('SENDING','UNKNOWN') for r in self.store.orders()):raise
                 self.log('API_CONNECTION_UNAVAILABLE',exc,position=self.store.position())
@@ -167,9 +177,10 @@ class RecoveryLoop:
                 self.recovering=True;self.had_outage=True;self.history_fresh=False;self.last_history=None
                 self.failures+=1
             waiting=self.recovering or event=='WAIT_API_RECOVERY'
-            atomic_json(self.controls.state/'health.json',dict(time=iso(self.clock()),event=event,
-                halt=self.store.meta()['halt'],position=self.store.position(),broker_state_fresh=not waiting,
-                operations_to=iso(self.last_ops) if self.last_ops else None))
+            if event!='WAIT_STORAGE':
+                atomic_json(self.controls.state/'health.json',dict(time=iso(self.clock()),event=event,
+                    halt=self.store.meta()['halt'],position=self.store.position(),broker_state_fresh=not waiting,
+                    operations_to=iso(self.last_ops) if self.last_ops else None))
             self.log(event,position=self.store.position())
             if event=='HALTED':return 78
             if once:return 75 if waiting else 0

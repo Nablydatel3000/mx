@@ -290,7 +290,7 @@ class LiveEngineTests(SQLiteResourceTestCase):
     def test_actual_cli_once_uses_mock_broker_and_restores_environment(self):
         self.signal();cfg,credential,locks,clock,factory=self.cli_environment()
         with patch.object(live,'ACCOUNT_LOCK_ROOT',locks),patch.object(live,'datetime',clock), \
-             patch.object(live,'Broker',side_effect=factory),patch.object(live,'download_daily',return_value=self.root/'snapshot'), \
+             patch.object(live,'Broker',side_effect=factory),patch('src.gldrubf_bot.live_recovery.fetch_history',return_value=self.root/'snapshot'), \
              patch.object(live.Engine,'ingest',return_value=True), \
              patch.dict(os.environ,{'T_INVEST_TOKEN':'synthetic-prior'}),contextlib.redirect_stdout(io.StringIO()) as output:
             result=live.main(['run','--allow-live','--once','--config',str(cfg),'--state',str(self.root),'--credential-file',str(credential)])
@@ -313,7 +313,7 @@ class LiveEngineTests(SQLiteResourceTestCase):
             locked.append(True);return cancel(key)
         self.broker.cancel=checked
         with patch.object(live,'ACCOUNT_LOCK_ROOT',locks),patch.object(live,'datetime',clock), \
-             patch.object(live,'Broker',side_effect=factory),patch.object(live,'download_daily',return_value=self.root/'snapshot'), \
+             patch.object(live,'Broker',side_effect=factory),patch('src.gldrubf_bot.live_recovery.fetch_history',return_value=self.root/'snapshot'), \
              patch.object(live.Engine,'ingest',return_value=True),contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(live.main(['run','--allow-live','--config',str(cfg),'--state',str(self.root),'--credential-file',str(credential)]),0)
         self.assertTrue(locked);self.assertEqual(len(self.broker.cancels),1)

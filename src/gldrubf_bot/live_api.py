@@ -17,7 +17,6 @@ from .api_error_codes import read_error_codes,extract_codes
 from .models import DataError,number,instant,iso,UTC
 from .live_market import LiveReadClient
 from .live_errors import DefinitelyNotSent
-from .live_recovery import ReadRetries
 
 UID='b347fe28-0d2a-45bf-b3bd-cda8a6ac64e6'
 READ={'UsersService/GetAccounts','UsersService/GetMarginAttributes','OperationsService/GetPositions',
@@ -65,6 +64,7 @@ class RetryingReadClient(LiveReadClient):
 
 class Broker:
     def __init__(self,account,*,transport=None,write_guard=None,retries=None):
+        from .live_recovery import ReadRetries
         self.retries=retries or ReadRetries()
         raw_transport=transport or urllib.request.build_opener(api.NoRedirect()).open
         def checked_transport(request,**kwargs):

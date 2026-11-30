@@ -21,7 +21,8 @@ from .locking import runner_lock
 from .models import DataError,UTC,instant,iso,number
 from .operations import atomic_json
 from .live_api import Broker,UID,quoted,integer
-from .live_store import Store,TERMINAL
+from .live_store import TERMINAL
+from .live_storage import StorageStore as Store,MemoryHistory,HistoryRevision,require_space,verify_accepted
 from .live_market import limit_status
 from .live_errors import DefinitelyNotSent
 from .live_recovery import RecoveryLoop
@@ -52,7 +53,7 @@ def load_config(path):
 def fingerprint(c):
     root=Path(__file__).parent
     software={name:hashlib.sha256((root/name).read_bytes()).hexdigest() for name in
-        ('live.py','live_api.py','live_store.py','live_market.py','live_errors.py','strategy.py','api.py','autonomous.py','locking.py','history.py','live_recovery.py')}
+        ('live.py','live_api.py','live_store.py','live_market.py','live_errors.py','strategy.py','api.py','autonomous.py','locking.py','history.py','live_recovery.py','live_storage.py')}
     return hashlib.sha256(encoded(dict(config=c,software=software))).hexdigest()
 
 
@@ -83,6 +84,7 @@ class Controls:
         row=next((r for r in self.store.orders() if r['request_id']==payload.get('orderId')),None)
         if row is None or payload.get('accountId')!=self.config['account_id']:raise DataError('Unowned LIVE request')
         if method=='OrdersService/PostOrder':
+            require_space(self.state)
             if getattr(self,'read_recovery_required',lambda:False)():raise DataError('LIVE read recovery not reconciled')
             if not self.permitted() or row['status']!='SENDING' or json.loads(row['payload'])!=payload:
                 raise DataError('LIVE dispatch not authorized')
@@ -149,13 +151,14 @@ class Engine:
             self.store.record_order(order['request_id'],self.broker.order(order['request_id']),self.clock())
 
     def ingest(self,snapshot):
-        manifest,rows=load_snapshot(snapshot);now=self.clock()
+        manifest,rows=snapshot.load() if isinstance(snapshot,MemoryHistory) else load_snapshot(snapshot);now=self.clock()
         if manifest['uid']!=UID or manifest['from']!=self.store.meta()['source_from'] or instant(manifest['to'])>now or instant(manifest['captured_at'])>now:
             raise DataError('Wrong/future LIVE history')
         if (now-instant(manifest['captured_at'])).total_seconds()>300:raise DataError('LIVE snapshot stale')
         age=history_age(rows,now,self.config['max_complete_age_hours'])
         self.store.snapshot('HISTORY_AGE',age,self.clock())
         if not age or not age['fresh']:return False
+        if isinstance(snapshot,MemoryHistory):verify_accepted(self.store,rows)
         self.store.ingest(rows,now);return True
 
     def step(self,history_fresh=True):
@@ -247,6 +250,7 @@ class Engine:
         selection=getattr(self.broker.read,'last_calendar_evidence',None)
         if isinstance(selection,dict):context['calendar_selection']=selection
         if self.controls.read_recovery_required():return 'WAIT_API_RECOVERY'
+        require_space(self.controls.state)
         self.store.intent(signal,phase,side,qty,position,payload,current,context)
         self.controls.dispatch_context=(current,quote.time,book_time,calendar,status_from,status_to)
         try:self.store.ack(payload['orderId'],self.broker.post(payload),self.clock())
@@ -427,6 +431,7 @@ def main(argv=None):
         if store is not None and args.command not in ('status','preflight'):
             try:
                 detail={k:getattr(exc,k,None) for k in ('method','http_status','content_type','category','grpc_code','api_code')} if isinstance(exc,APIError) else None
+                if isinstance(exc,HistoryRevision):detail=exc.details
                 if not store.meta()['halt']:store.halt('LIVE_API_DATA_OR_STATE_ERROR',datetime.now(UTC),detail)
                 elif detail is not None:
                     with store.db() as db:db.execute('INSERT INTO live_events(time,category,details) VALUES(?,?,?)',

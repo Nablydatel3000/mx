@@ -46,7 +46,8 @@ def read_db(path):
     return db
 
 
-def upgrade(config_path,state,*,apply=False,acknowledge=None,rollback_backup=None):
+def upgrade(config_path,state,*,apply=False,acknowledge=None,rollback_backup=None,
+            source_software=None,changed_files=('live.py','live_api.py'),backup_directory='recovery-upgrades'):
     service_identity()
     state=Path(state).resolve();paper=Path('/var/lib/gldrubf').resolve()
     if state==paper or paper in state.parents or state in paper.parents:raise DataError('PAPER forbidden')
@@ -54,9 +55,11 @@ def upgrade(config_path,state,*,apply=False,acknowledge=None,rollback_backup=Non
     path=state/'live.sqlite3'
     if path.is_symlink() or not path.is_file() or not path.stat().st_size:raise DataError('Existing physical database required')
     if any(Path(str(path)+suffix).exists() for suffix in ('-wal','-journal')):raise DataError('Offline sidecars require review')
-    config=live.load_config(config_path);old=legacy_fingerprint(config);new=live.fingerprint(config)
-    for name,digest in LEGACY_SOFTWARE.items():
-        if name not in ('live.py','live_api.py') and hashlib.sha256((Path(live.__file__).parent/name).read_bytes()).hexdigest()!=digest:
+    if backup_directory not in ('recovery-upgrades','storage-upgrades'):raise DataError('Unknown offline transition')
+    software=LEGACY_SOFTWARE if source_software is None else source_software
+    config=live.load_config(config_path);old=hashlib.sha256(encoded(dict(config=config,software=software))).hexdigest();new=live.fingerprint(config)
+    for name,digest in software.items():
+        if name not in changed_files and hashlib.sha256((Path(live.__file__).parent/name).read_bytes()).hexdigest()!=digest:
             raise DataError('Unchanged core differs from reviewed legacy bundle')
     source,target=(new,old) if rollback_backup is not None else (old,new)
     if source==target:raise DataError('Software transition required')
@@ -80,7 +83,7 @@ def upgrade(config_path,state,*,apply=False,acknowledge=None,rollback_backup=Non
             digest=execution_digest(db)
             if rollback_backup is not None:
                 backup=Path(rollback_backup).resolve()
-                if backup.parent!=state/'recovery-upgrades':raise DataError('Local upgrade backup required')
+                if backup.parent!=state/backup_directory:raise DataError('Local upgrade backup required')
                 manifest=json.loads((backup/'manifest.json').read_text())
                 if manifest['source']!=old or manifest['target']!=new or manifest['ledger_id']!=meta['ledger_id'] or manifest['executions_sha256']!=digest:raise DataError('Rollback after changed executions forbidden')
                 if hashlib.sha256((backup/'live.sqlite3').read_bytes()).hexdigest()!=manifest['sqlite_sha256']:raise DataError('Backup integrity failed')
@@ -90,7 +93,7 @@ def upgrade(config_path,state,*,apply=False,acknowledge=None,rollback_backup=Non
                     if tuple(saved_meta)!=(old,meta['ledger_id']) or saved.execute('PRAGMA quick_check').fetchone()[0]!='ok' or execution_digest(saved)!=digest:raise DataError('Backup validation failed')
             if not apply:return dict(category='offline_upgrade_compatible',rollback=rollback_backup is not None,halt_preserved=True)
             if acknowledge!=ACK:raise DataError('Explicit offline upgrade acknowledgement required')
-            now=datetime.now(UTC);directory=state/'recovery-upgrades'/now.strftime('%Y%m%dT%H%M%S_%fZ')
+            now=datetime.now(UTC);directory=state/backup_directory/now.strftime('%Y%m%dT%H%M%S_%fZ')
             directory.parent.mkdir(mode=0o700,exist_ok=True);directory.mkdir(mode=0o700)
             dest=directory/'live.sqlite3';fd=os.open(dest,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600);os.close(fd)
             with closing(sqlite3.connect(dest)) as copy:
@@ -116,7 +119,7 @@ def upgrade(config_path,state,*,apply=False,acknowledge=None,rollback_backup=Non
             db.execute('INSERT INTO live_events(time,category,details) VALUES(?,?,?)',
                 (iso(now),'OFFLINE_RECOVERY_ROLLBACK' if rollback_backup is not None else 'OFFLINE_RECOVERY_UPGRADE',
                  encoded(dict(source=source,target=target,backup=directory.name)).decode()))
-        return dict(category='offline_upgrade_completed',backup='recovery-upgrades/'+directory.name,rollback=rollback_backup is not None,
+        return dict(category='offline_upgrade_completed',backup=backup_directory+'/'+directory.name,rollback=rollback_backup is not None,
                     halt_preserved=True,stop_present=True,permission_not_updated=True)
 
 

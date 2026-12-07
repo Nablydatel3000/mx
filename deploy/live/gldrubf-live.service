@@ -2,15 +2,18 @@
 Description=Explicitly armed GLDRUBF LIVE (independent of PAPER)
 Wants=network-online.target time-sync.target
 After=network-online.target time-sync.target
-StartLimitIntervalSec=300
+StartLimitIntervalSec=3600
 StartLimitBurst=3
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
 User=gldrubf-live
 Group=gldrubf-live
 WorkingDirectory=/opt/gldrubf-live/mx
-ExecStart=/usr/bin/python3 -m src.gldrubf_bot.live_credential_entrypoint run --allow-live
+ExecStart=/usr/bin/python3 -m src.gldrubf_bot.live_credential_entrypoint run --allow-live --supervised
+ExecStop=/usr/bin/python3 -m src.gldrubf_bot.live_process_control stop-request
+ExecStopPost=/usr/bin/python3 -m src.gldrubf_bot.live_process_control exit-report
 LoadCredential=trading-token:/etc/gldrubf-live/trading-token
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUNBUFFERED=1
@@ -22,6 +25,10 @@ UMask=0077
 Restart=on-failure
 RestartPreventExitStatus=78
 RestartSec=15
+WatchdogSec=180
+WatchdogSignal=SIGKILL
+LimitCORE=0
+TimeoutStartSec=120
 KillSignal=SIGTERM
 TimeoutStopSec=90
 NoNewPrivileges=true

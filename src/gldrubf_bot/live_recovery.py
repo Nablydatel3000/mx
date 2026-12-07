@@ -42,12 +42,15 @@ class ReadRetries:
         if type(attempts) is not int or not 1<=attempts<=4:raise ValueError('Read attempts must be 1..4')
         self.attempts=attempts;self.sleep=sleep or time.sleep;self.jitter=jitter or random.uniform;self.log=log
         self.required=False;self.generation=0
+        self.progress=lambda:None
 
     def call(self,method,operation):
         for attempt in range(self.attempts):
+            self.progress()
             try:
                 result=operation()
             except api.APIError as exc:
+                self.progress()
                 if exc.method!=method or not transient_read(exc):raise
                 self.required=True;self.generation+=1
                 self.log('API_READ_RETRY' if attempt+1<self.attempts else 'API_READ_BATCH_EXHAUSTED',exc,attempt=attempt+1)
@@ -55,6 +58,7 @@ class ReadRetries:
                 cap=min(2**attempt,8)
                 self.sleep(self.jitter(cap/2,cap))
             else:
+                self.progress()
                 if attempt:self.log('API_READ_RESPONSE_RESTORED',attempts=attempt+1)
                 return result
 
@@ -65,13 +69,14 @@ class RecoveryLoop:
     A completed retry does not itself authorize trading. Any retry during the
     barrier invalidates that barrier and forces another complete clean pass.
     """
-    def __init__(self,engine,check,*,clock=None,sleep=None,jitter=None,log=log_event):
+    def __init__(self,engine,check,*,clock=None,sleep=None,jitter=None,log=log_event,lifecycle=None):
         self.engine=engine;self.store=engine.store;self.broker=engine.broker;self.controls=engine.controls
         self.check=check;self.clock=clock or (lambda:datetime.now(UTC))
         self.sleep=sleep or time.sleep;self.jitter=jitter or random.uniform;self.log=log
         self.previous=None;self.last_history=None;self.history_fresh=False;self.last_ops=None
         self.recovering=True;self.failures=0;self.had_outage=False
         self.had_storage_wait=False
+        self.lifecycle=lifecycle
 
     def required(self):
         retries=getattr(self.broker,'retries',None)
@@ -99,6 +104,7 @@ class RecoveryLoop:
 
     def barrier(self):
         from . import live
+        if self.lifecycle:self.lifecycle.reconciling()
         self.check()
         # Re-run the existing full SQLite semantics and external highwater checks.
         live.Store(self.store.path,live.fingerprint(self.controls.config),instant(self.store.meta()['source_from']),self.clock())
@@ -127,6 +133,7 @@ class RecoveryLoop:
             self.engine.stop('LIVE_PERMISSION_OR_KILL');return 'HALTED'
         if self.store.meta()['halt']:return 'HALTED'
         if self.generation()!=generation:return 'WAIT_API_RECOVERY'
+        if self.lifecycle:self.lifecycle.reconciled()
         retries=getattr(self.broker,'retries',None)
         if retries is not None:retries.required=False
         self.recovering=False;self.failures=0
@@ -158,6 +165,7 @@ class RecoveryLoop:
     def wait(self,seconds):
         remaining=seconds
         while remaining>0:
+            if self.lifecycle:self.lifecycle.pulse()
             self.check()
             if self.store.meta()['halt'] or not self.controls.permitted():break
             part=min(remaining,1);self.sleep(part);remaining-=part
@@ -177,6 +185,7 @@ class RecoveryLoop:
                 self.recovering=True;self.had_outage=True;self.history_fresh=False;self.last_history=None
                 self.failures+=1
             waiting=self.recovering or event=='WAIT_API_RECOVERY'
+            if self.lifecycle:self.lifecycle.checkpoint(not waiting and event not in ('HALTED','WAIT_HISTORY','WAIT_PROCESS_RECOVERY'))
             if event!='WAIT_STORAGE':
                 atomic_json(self.controls.state/'health.json',dict(time=iso(self.clock()),event=event,
                     halt=self.store.meta()['halt'],position=self.store.position(),broker_state_fresh=not waiting,

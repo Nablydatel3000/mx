@@ -76,10 +76,12 @@ def main(argv=None):
     parser.add_argument('--config',type=Path,default=Path('/etc/gldrubf-live/config.json'))
     parser.add_argument('--state',type=Path,default=Path('/var/lib/gldrubf-live'))
     parser.add_argument('--allow-live',action='store_true')
+    parser.add_argument('--supervised',action='store_true')
     args=parser.parse_args(argv)
     try:
         service_identity()
         if args.allow_live!=(args.command=='run'):raise CredentialFailure('explicit_run_permission_required_or_misplaced')
+        if args.supervised and args.command!='run':raise CredentialFailure('supervision_only_supports_run')
         with delivered_credential() as credential:
             if args.command=='credential-check':
                 print(json.dumps(dict(category='credential_access_ok',live_enabled=False)));return 0
@@ -91,7 +93,7 @@ def main(argv=None):
             if args.command=='run':
                 # Same explicit flag as the original unit; never issue permission
                 # or clear STOP/halt here. Not available in manage.sh.
-                return live.main(command+['--allow-live'])
+                return live.main(command+['--allow-live']+(['--supervised'] if args.supervised else []))
             with redirect_stdout(io.StringIO()) as output:code=live.main(command)
             if code:
                 live.secret(credential)  # Detect a credential-access race safely.

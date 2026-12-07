@@ -47,7 +47,7 @@ def read_db(path):
 
 
 def upgrade(config_path,state,*,apply=False,acknowledge=None,rollback_backup=None,
-            source_software=None,changed_files=('live.py','live_api.py'),backup_directory='recovery-upgrades'):
+            source_software=None,changed_files=('live.py','live_api.py'),backup_directory='recovery-upgrades',extra_files=()):
     service_identity()
     state=Path(state).resolve();paper=Path('/var/lib/gldrubf').resolve()
     if state==paper or paper in state.parents or state in paper.parents:raise DataError('PAPER forbidden')
@@ -55,7 +55,8 @@ def upgrade(config_path,state,*,apply=False,acknowledge=None,rollback_backup=Non
     path=state/'live.sqlite3'
     if path.is_symlink() or not path.is_file() or not path.stat().st_size:raise DataError('Existing physical database required')
     if any(Path(str(path)+suffix).exists() for suffix in ('-wal','-journal')):raise DataError('Offline sidecars require review')
-    if backup_directory not in ('recovery-upgrades','storage-upgrades'):raise DataError('Unknown offline transition')
+    if backup_directory not in ('recovery-upgrades','storage-upgrades','reboot-upgrades'):raise DataError('Unknown offline transition')
+    if any(n not in ('process-state.json','process-stop-request.json','process-supervisor-exit.json') for n in extra_files):raise DataError('Unknown process metadata backup')
     software=LEGACY_SOFTWARE if source_software is None else source_software
     config=live.load_config(config_path);old=hashlib.sha256(encoded(dict(config=config,software=software))).hexdigest();new=live.fingerprint(config)
     for name,digest in software.items():
@@ -99,9 +100,10 @@ def upgrade(config_path,state,*,apply=False,acknowledge=None,rollback_backup=Non
             with closing(sqlite3.connect(dest)) as copy:
                 db.backup(copy)
                 if copy.execute('PRAGMA quick_check').fetchone()[0]!='ok':raise DataError('Backup integrity failed')
-            for name in ('LEDGER_INITIALIZED.json','live.highwater.json','STOP','LIVE_PERMISSION.json'):
+            for name in ('LEDGER_INITIALIZED.json','live.highwater.json','STOP','LIVE_PERMISSION.json')+tuple(extra_files):
                 original=state/name
                 if original.exists():
+                    if name in extra_files and (original.is_symlink() or original.stat().st_nlink!=1 or original.stat().st_size>8192):raise DataError('Process metadata backup refused')
                     fd=os.open(directory/name,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
                     with os.fdopen(fd,'wb') as output:output.write(original.read_bytes());output.flush();os.fsync(output.fileno())
             atomic_json(directory/'manifest.json',dict(source=source,target=target,ledger_id=meta['ledger_id'],

@@ -26,6 +26,8 @@ from .live_storage import StorageStore as Store,MemoryHistory,HistoryRevision,re
 from .live_market import limit_status
 from .live_errors import DefinitelyNotSent
 from .live_recovery import RecoveryLoop
+from .live_lifecycle import ProcessSession,RecoveryRefused
+from .live_watchdog import ProgressWatchdog
 
 ACK='LIVE_GLDRUBF_2_CONTRACTS_15000_RUB_EXCLUSIVE'
 ACCOUNT_LOCK_ROOT=Path('/var/lib/gldrubf-live/locks')
@@ -53,7 +55,7 @@ def load_config(path):
 def fingerprint(c):
     root=Path(__file__).parent
     software={name:hashlib.sha256((root/name).read_bytes()).hexdigest() for name in
-        ('live.py','live_api.py','live_store.py','live_market.py','live_errors.py','strategy.py','api.py','autonomous.py','locking.py','history.py','live_recovery.py','live_storage.py')}
+        ('live.py','live_api.py','live_store.py','live_market.py','live_errors.py','strategy.py','api.py','autonomous.py','locking.py','history.py','live_recovery.py','live_storage.py','live_lifecycle.py','live_watchdog.py')}
     return hashlib.sha256(encoded(dict(config=c,software=software))).hexdigest()
 
 
@@ -85,6 +87,8 @@ class Controls:
         if row is None or payload.get('accountId')!=self.config['account_id']:raise DataError('Unowned LIVE request')
         if method=='OrdersService/PostOrder':
             require_space(self.state)
+            session=getattr(self,'process_session',None)
+            if session is not None and (not session.authorized or session.stopping):raise DataError('Process recovery not authorized')
             if getattr(self,'read_recovery_required',lambda:False)():raise DataError('LIVE read recovery not reconciled')
             if not self.permitted() or row['status']!='SENDING' or json.loads(row['payload'])!=payload:
                 raise DataError('LIVE dispatch not authorized')
@@ -250,6 +254,8 @@ class Engine:
         selection=getattr(self.broker.read,'last_calendar_evidence',None)
         if isinstance(selection,dict):context['calendar_selection']=selection
         if self.controls.read_recovery_required():return 'WAIT_API_RECOVERY'
+        session=getattr(self.controls,'process_session',None)
+        if session is not None and (not session.authorized or session.stopping):return 'WAIT_PROCESS_RECOVERY'
         require_space(self.controls.state)
         self.store.intent(signal,phase,side,qty,position,payload,current,context)
         self.controls.dispatch_context=(current,quote.time,book_time,calendar,status_from,status_to)
@@ -310,9 +316,11 @@ def main(argv=None):
     p.add_argument('--allow-live',action='store_true')
     p.add_argument('--acknowledge');p.add_argument('--expires-utc');p.add_argument('--once',action='store_true')
     p.add_argument('--refresh',action='store_true',help='Status only: refresh broker reads, no orders')
+    p.add_argument('--supervised',action='store_true',help='Enrolled systemd process recovery and watchdog; run only')
     args=p.parse_args(argv);state=args.state.resolve();store=None;engine=None
-    previous_token=os.environ.get('T_INVEST_TOKEN');old_handler=None
+    previous_token=os.environ.get('T_INVEST_TOKEN');old_handler=None;old_int_handler=None;session=None;run_code=None
     try:
+        if args.supervised and args.command!='run':raise DataError('Supervision only supports run')
         paper=Path('/var/lib/gldrubf').resolve()
         if state==paper or paper in state.parents or state in paper.parents:raise DataError('PAPER path forbidden')
         if args.command=='install-token':
@@ -364,6 +372,7 @@ def main(argv=None):
             stack.enter_context(runner_lock(ACCOUNT_LOCK_ROOT/(digest+'.lock')))
             check=stack.enter_context(runner_lock(dbpath))
             source=datetime.combine(now.date(),daytime.min,UTC)-timedelta(days=730)
+            if args.supervised and not dbpath.with_suffix('.highwater.json').is_file():raise RecoveryRefused('HIGHWATER_REQUIRED')
             store=Store(dbpath,fingerprint(c),source,now,allow_empty_new=args.command=='init' and not initialized.exists())
             if initialized.exists() and json.loads(initialized.read_text()).get('ledger_id')!=store.meta()['ledger_id']:
                 raise DataError('LIVE initialized marker belongs to another ledger')
@@ -383,12 +392,19 @@ def main(argv=None):
                 for row in output['orders']:row.pop('payload',None)
                 print(json.dumps(output,ensure_ascii=False,indent=2));return 0
             os.environ.pop('SSLKEYLOGFILE',None)
+            if args.command=='run' and args.supervised:
+                session=ProcessSession(store,controls,clock=lambda:datetime.now(UTC));session.begin()
+                stack.callback(lambda:session.finish(run_code if run_code is not None else 78))
+                watchdog=ProgressWatchdog();stack.callback(watchdog.close)
+                session.progress=watchdog.pulse;watchdog.start()
             os.environ['T_INVEST_TOKEN']=secret(args.credential_file)
             broker=Broker(c['account_id'],write_guard=controls.guard)
+            if session and hasattr(broker,'retries'):broker.retries.progress=session.pulse
             if args.command!='run':broker.accounts()
             engine=Engine(store,broker,controls)
             def cleanup():
                 import sys
+                if session and (session.host_shutdown or session.watchdog_exit):return
                 if args.command=='run' and (sys.exc_info()[0] is not None or (state/'STOP').exists() or store.meta()['halt']):
                     original_halt=store.meta()['halt']
                     try:
@@ -422,9 +438,13 @@ def main(argv=None):
                 print('Cancel requested and order state queried; inspect status before any restart.');return 0
             if not args.allow_live or not controls.permitted():raise DataError('LIVE disabled')
             def stop_signal(*unused):
-                atomic_json(state/'STOP',dict(reason='PROCESS_STOP',at=iso(datetime.now(UTC))));raise KeyboardInterrupt()
+                if session:session.signal_stop()
+                elif not (state/'STOP').exists():atomic_json(state/'STOP',dict(reason='PROCESS_STOP',at=iso(datetime.now(UTC))))
+                raise KeyboardInterrupt()
             old_handler=signal.signal(signal.SIGTERM,stop_signal)
-            return RecoveryLoop(engine,check,clock=lambda:datetime.now(UTC)).run(once=args.once)
+            if session:old_int_handler=signal.signal(signal.SIGINT,stop_signal)
+            run_code=RecoveryLoop(engine,check,clock=lambda:datetime.now(UTC),lifecycle=session).run(once=args.once)
+            return run_code
     except KeyboardInterrupt:
         return 0
     except Exception as exc:
@@ -432,7 +452,8 @@ def main(argv=None):
             try:
                 detail={k:getattr(exc,k,None) for k in ('method','http_status','content_type','category','grpc_code','api_code')} if isinstance(exc,APIError) else None
                 if isinstance(exc,HistoryRevision):detail=exc.details
-                if not store.meta()['halt']:store.halt('LIVE_API_DATA_OR_STATE_ERROR',datetime.now(UTC),detail)
+                if isinstance(exc,RecoveryRefused):detail=exc.details
+                if not store.meta()['halt']:store.halt(exc.details['reason'] if isinstance(exc,RecoveryRefused) else 'LIVE_API_DATA_OR_STATE_ERROR',datetime.now(UTC),detail)
                 elif detail is not None:
                     with store.db() as db:db.execute('INSERT INTO live_events(time,category,details) VALUES(?,?,?)',
                         (iso(datetime.now(UTC)),'LIVE_API_DATA_OR_STATE_ERROR',encoded(detail).decode()))
@@ -442,6 +463,7 @@ def main(argv=None):
         return 78
     finally:
         if old_handler is not None:signal.signal(signal.SIGTERM,old_handler)
+        if old_int_handler is not None:signal.signal(signal.SIGINT,old_int_handler)
         if previous_token is None:os.environ.pop('T_INVEST_TOKEN',None)
         else:os.environ['T_INVEST_TOKEN']=previous_token
 

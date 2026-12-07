@@ -1,0 +1,22 @@
+{
+  "retrieved_on": "2026-12-07",
+  "sources": [
+    {
+      "url": "https://raw.githubusercontent.com/systemd/systemd/v255/man/systemd.exec.xml",
+      "sha256": "a0cba490c60152ca042beeab42183c2f63e209113be18afee89c6e5cdf50478c"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/systemd/systemd/v255/man/systemd.service.xml",
+      "sha256": "439322b120014971f37e0a96adc6cb827367846ff6c16f193e9ec4b15931033b"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/systemd/systemd/v255/man/org.freedesktop.systemd1.xml",
+      "sha256": "6a35cbc5759245a78d4bd61c6ea16b2409b2614a4a55e4bad9b6efda49179972"
+    }
+  ],
+  "facts": [
+    "Manager SystemState stopping means the system is shutting down",
+    "SERVICE_RESULT/EXIT_CODE/EXIT_STATUS are supplied to ExecStop and ExecStopPost",
+    "ExecStopPost runs after main exit; WatchdogSec and RestartPreventExitStatus are independent controls"
+  ]
+}

@@ -11,6 +11,8 @@ import json
 import os
 from pathlib import Path
 import signal
+import sqlite3
+import sys
 import time
 from uuid import uuid4
 
@@ -307,6 +309,29 @@ def secret(path):
     return value
 
 
+def run_failure(exc,loop):
+    """Fixed labels and local source location only. Never serialize exception text."""
+    reason='LIVE_UNEXPECTED_FAILURE'
+    detail=dict(stage=loop.stage,failure_count=loop.failures,exception='other')
+    for kind,label in ((RecoveryRefused,'LIVE_RECOVERY_REFUSED'),(HistoryRevision,'LIVE_HISTORY_REVISION'),
+                       (APIError,'LIVE_API_ERROR'),(sqlite3.Error,'LIVE_SQLITE_ERROR'),
+                       (DataError,'LIVE_DATA_ERROR'),(OSError,'LIVE_IO_ERROR'),
+                       (ValueError,'LIVE_VALUE_ERROR'),(KeyError,'LIVE_KEY_ERROR'),(TypeError,'LIVE_TYPE_ERROR')):
+        if isinstance(exc,kind):
+            reason=label;detail['exception']=kind.__name__;break
+    tb=exc.__traceback__
+    while tb:
+        code=tb.tb_frame.f_code
+        if Path(code.co_filename).parent==Path(__file__).parent:
+            detail.update(source=Path(code.co_filename).name,line=tb.tb_lineno)
+        tb=tb.tb_next
+    if isinstance(exc,RecoveryRefused):reason=exc.details['reason']
+    if isinstance(exc,(RecoveryRefused,HistoryRevision)):detail.update(exc.details)
+    if isinstance(exc,APIError):
+        detail.update({k:getattr(exc,k,None) for k in ('method','http_status','content_type','category','grpc_code','api_code')})
+    return reason,detail
+
+
 def main(argv=None):
     p=argparse.ArgumentParser(description='Separate GLDRUBF LIVE, explicitly gated. Never uses PAPER DB.')
     p.add_argument('command',choices=['init','arm','run','status','preflight','sync','resume','kill','cancel','install-token'])
@@ -318,13 +343,13 @@ def main(argv=None):
     p.add_argument('--refresh',action='store_true',help='Status only: refresh broker reads, no orders')
     p.add_argument('--supervised',action='store_true',help='Enrolled systemd process recovery and watchdog; run only')
     args=p.parse_args(argv);state=args.state.resolve();store=None;engine=None
-    previous_token=os.environ.get('T_INVEST_TOKEN');old_handler=None;old_int_handler=None;session=None;run_code=None
+    previous_token=os.environ.get('T_INVEST_TOKEN');old_handler=None;old_int_handler=None;session=None;run_code=None;recorded=None
     try:
         if args.supervised and args.command!='run':raise DataError('Supervision only supports run')
         paper=Path('/var/lib/gldrubf').resolve()
         if state==paper or paper in state.parents or state in paper.parents:raise DataError('PAPER path forbidden')
         if args.command=='install-token':
-            import getpass,re,sys,warnings
+            import getpass,re,warnings
             if not sys.stdin.isatty() or not sys.stdout.isatty():raise DataError('Local hidden console required')
             with warnings.catch_warnings():
                 warnings.simplefilter('error',getpass.GetPassWarning)
@@ -403,7 +428,6 @@ def main(argv=None):
             if args.command!='run':broker.accounts()
             engine=Engine(store,broker,controls)
             def cleanup():
-                import sys
                 if session and (session.host_shutdown or session.watchdog_exit):return
                 if args.command=='run' and (sys.exc_info()[0] is not None or (state/'STOP').exists() or store.meta()['halt']):
                     original_halt=store.meta()['halt']
@@ -443,12 +467,28 @@ def main(argv=None):
                 raise KeyboardInterrupt()
             old_handler=signal.signal(signal.SIGTERM,stop_signal)
             if session:old_int_handler=signal.signal(signal.SIGINT,stop_signal)
-            run_code=RecoveryLoop(engine,check,clock=lambda:datetime.now(UTC),lifecycle=session).run(once=args.once)
+            loop=RecoveryLoop(engine,check,clock=lambda:datetime.now(UTC),lifecycle=session)
+            try:run_code=loop.run(once=args.once)
+            except Exception as exc:
+                # Capture before ExitStack cancellation/finish can mask the cause.
+                reason,detail=run_failure(exc,loop)
+                try:
+                    print(json.dumps(dict(event='LIVE_RUN_FAILED',reason=reason,
+                        **{k:detail[k] for k in ('stage','exception','failure_count','source','line') if k in detail})),
+                        file=sys.stderr,flush=True)
+                except OSError:pass
+                if not store.meta()['halt']:
+                    store.halt(reason,datetime.now(UTC),detail)
+                else:
+                    with store.db() as db:db.execute('INSERT INTO live_events(time,category,details) VALUES(?,?,?)',
+                        (iso(datetime.now(UTC)),reason,encoded(detail).decode()))
+                recorded=exc
+                raise
             return run_code
     except KeyboardInterrupt:
         return 0
     except Exception as exc:
-        if store is not None and args.command not in ('status','preflight'):
+        if exc is not recorded and store is not None and args.command not in ('status','preflight'):
             try:
                 detail={k:getattr(exc,k,None) for k in ('method','http_status','content_type','category','grpc_code','api_code')} if isinstance(exc,APIError) else None
                 if isinstance(exc,HistoryRevision):detail=exc.details

@@ -105,6 +105,7 @@ def approval(store,controls,clock=lambda:datetime.now(UTC)):
 class ProcessSession:
     def __init__(self,store,controls,*,clock=lambda:datetime.now(UTC),monotonic=time.monotonic,pulse=lambda:None):
         self.store=store;self.controls=controls;self.state=controls.state;self.clock=clock;self.monotonic=monotonic
+        self.verified_logged=False
         self.progress=pulse;self.frame=None;self.authorized=False;self.stopping=False
         self.host_shutdown=False;self.watchdog_exit=False;self.healthy_since=None
 
@@ -164,7 +165,12 @@ class ProcessSession:
         if self.stopping or not self.controls.permitted() or self.store.meta()['halt'] or boot_id()!=self.frame['boot_id']:
             raise RecoveryRefused('RECOVERY_FINAL_GUARD_FAILED')
         self.save('READY','BROKER_RECONCILED');self.authorized=True;self.healthy_since=self.monotonic()
-        self.audit('PROCESS_RECOVERY_VERIFIED');self.pulse()
+        # One durable process verification per run. Subsequent API recoveries
+        # update the same phase file and are reported by RecoveryLoop.
+        if not self.verified_logged:
+            self.audit('PROCESS_RECOVERY_VERIFIED')
+            self.verified_logged=True
+        self.pulse()
 
     def checkpoint(self,healthy):
         self.pulse()

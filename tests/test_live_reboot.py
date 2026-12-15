@@ -201,6 +201,111 @@ with runner_lock(state/'live.sqlite3'):
         self.assertEqual(restored.frame['reason'],'CONFIRMED_REBOOT');self.assertEqual(self.ready(restored),0)
         self.assertFalse(self.broker.posts)
 
+    def test_dec15_supervised_timeline_with_hypothetical_validation_failure(self):
+        from src.gldrubf_bot.api import APIError
+        cfg,credential,locks,clock,factory=self.cli_environment()
+        start=self.now
+        method='MarketDataService/GetCandles'
+        times=[]
+        def at(seconds):
+            self.now=start+timedelta(seconds=seconds)
+            times.append(seconds)
+        def history(loop,force=False):
+            if not force and times==[0,31]:
+                for failed,restored in ((31,31),(47,48)):
+                    if times[-1]!=failed:at(failed)
+                    error=APIError('private',method=method,http_status=503,grpc_code=14,category='server_error')
+                    self.broker.retries.call(method,Mock(side_effect=[error,{}]))
+                    at(restored)
+                at(53)
+            return True
+        def wait(loop,seconds):
+            if times==[0]:at(31)
+            elif times[-1]==53:
+                self.assertTrue(15<=seconds<=30)
+                self.assertFalse(loop.lifecycle.authorized)
+                at(72)
+            else:raise AssertionError('unexpected cycle')
+        at(0)
+        self.broker.accounts=Mock(side_effect=[None,DataError('private')])
+        from src.gldrubf_bot.live_recovery import log_event
+        self.broker.retries.log=log_event
+        with patch.object(live,'ACCOUNT_LOCK_ROOT',locks),patch.object(live,'datetime',clock),patch.object(live,'Broker',side_effect=factory), \
+             patch.object(live,'ProgressWatchdog',return_value=Mock()),patch.object(RecoveryLoop,'history',history), \
+             patch.object(RecoveryLoop,'wait',wait),contextlib.redirect_stderr(io.StringIO()) as log,contextlib.redirect_stdout(io.StringIO()):
+            code=live.main(['run','--allow-live','--supervised','--config',str(cfg),'--state',str(self.root),'--credential-file',str(credential)])
+        self.assertEqual(code,78)
+        events=[json.loads(line)['event'] for line in log.getvalue().splitlines()]
+        self.assertEqual(events,['NO_SIGNAL']+['API_READ_RETRY','API_READ_RESPONSE_RESTORED']*2+['WAIT_API_RECOVERY','LIVE_RUN_FAILED'])
+        self.assertEqual(self.store.meta()['halt'],'LIVE_DATA_ERROR')
+        self.assertEqual(life.read_record(self.root/life.STATE)['phase'],'CRITICAL')
+        self.assertFalse(self.broker.posts);self.assertFalse(self.broker.cancels)
+
+    def test_dec15_flapping_candles_then_broker_outage_and_clean_pass(self):
+        from src.gldrubf_bot.api import APIError
+        session=self.start();loop=self.loop(session);retries=self.broker.retries
+        self.assertEqual(loop.run(once=True),0)
+        loop.log.assert_called_with('NO_SIGNAL',position=0)
+        def unavailable(method):
+            return APIError('private',method=method,http_status=503,grpc_code=14,category='server_error')
+        candles='MarketDataService/GetCandles'
+        def pages(force=False):
+            for _ in range(2):
+                retries.call(candles,Mock(side_effect=[unavailable(candles),{}]))
+            return True
+        good_history=loop.history.side_effect
+        loop.history.side_effect=pages
+        self.assertEqual(loop.run(once=True),75)
+        self.assertEqual(retries.generation,2)
+        self.assertEqual(sum(a[0][0]=='API_READ_RESPONSE_RESTORED' for a in retries.log.call_args_list),2)
+        loop.log.assert_called_with('WAIT_API_RECOVERY',position=0)
+        self.assertFalse(session.authorized)
+        loop.history.reset_mock()
+        method='UsersService/GetAccounts'
+        original=self.broker.accounts
+        self.broker.accounts=lambda:retries.call(method,Mock(side_effect=unavailable(method)))
+        with self.store.db() as db:count=db.execute('SELECT count(*) FROM live_events').fetchone()[0]
+        for _ in range(8):
+            self.assertEqual(loop.run(once=True),75)
+            self.assertFalse(session.authorized)
+        with self.store.db() as db:self.assertEqual(db.execute('SELECT count(*) FROM live_events').fetchone()[0],count)
+        self.broker.accounts=lambda:retries.call(method,Mock(side_effect=[unavailable(method),{}]))
+        self.assertEqual(loop.run(once=True),75)
+        loop.history.assert_not_called()
+        self.assertFalse(self.broker.posts);self.assertEqual(self.store.orders(),[])
+        self.assertIsNone(self.store.meta()['halt'])
+        self.broker.accounts=Mock(side_effect=original)
+        loop.history.side_effect=good_history
+        self.assertEqual(loop.run(once=True),0)
+        self.broker.accounts.assert_called_once();self.assertTrue(session.authorized)
+        self.assertFalse(retries.required);self.assertFalse(self.broker.posts)
+
+    def test_stale_history_after_ready_requires_full_pass(self):
+        session=self.start();loop=self.loop(session)
+        self.assertEqual(loop.run(once=True),0)
+        loop.history_fresh=False
+        loop.history.side_effect=lambda force=False:False
+        loop.run(once=True)
+        self.assertFalse(session.authorized)
+        self.broker.accounts=Mock(side_effect=self.broker.accounts)
+        loop.history.side_effect=lambda force=False:True
+        loop.history_fresh=True
+        self.assertEqual(loop.run(once=True),0)
+        self.broker.accounts.assert_called_once();self.assertTrue(session.authorized)
+
+    def test_watchdog_progress_during_capped_wait_without_reauthorizing(self):
+        session=self.start();loop=self.loop(session)
+        sent=[]
+        watchdog=ProgressWatchdog(monotonic=lambda:self.mono,notify=sent.append)
+        session.progress=watchdog.pulse
+        def advance(seconds):
+            self.mono+=seconds
+            if self.mono%10==0:watchdog.tick()
+        loop.sleep=advance;loop.wait(300)
+        self.assertEqual(sent,['WATCHDOG=1']*30)
+        self.assertFalse(session.authorized);self.assertFalse(self.broker.posts)
+        self.mono+=181;self.assertFalse(watchdog.tick())
+
     def test_api_unavailable_after_boot_waits_without_halt_or_trade(self):
         session=self.start();self.ready(session);self.host_stop(session);self.next_process(reboot=True);session=self.start()
         original=self.broker.accounts
@@ -330,6 +435,36 @@ with runner_lock(state/'live.sqlite3'):
             upgrade.upgrade(cfg,self.root,apply=True,acknowledge=upgrade.ACK,rollback_backup=backup)
         self.assertEqual(self.store.meta(),before);self.assertEqual((self.root/life.STATE).read_bytes(),frame)
         self.assertEqual((self.root/'LIVE_PERMISSION.json').read_bytes(),permission);self.assertTrue((self.root/'STOP').exists())
+
+    def test_offline_hardening_transition_and_rollback_preserve_blocks(self):
+        import hashlib
+        from src.gldrubf_bot import live_api_recovery_upgrade as fix
+        cfg,_,locks,_,_=self.cli_environment()
+        source=hashlib.sha256(encoded(dict(config=self.c,software=fix.SOURCE_SOFTWARE))).hexdigest()
+        with self.store.db() as db:db.execute('UPDATE live_meta SET config_hash=?',(source,))
+        self.store.halt('PROCESS_STOP_OR_FAILURE',self.now)
+        atomic_json(self.root/'STOP',dict(reason='manual'))
+        saved={p:p.read_bytes() for p in (self.root/'STOP',self.root/'LIVE_PERMISSION.json',self.root/life.STATE)}
+        before=self.store.meta()
+        with patch.object(base,'service_identity'),patch.object(live,'ACCOUNT_LOCK_ROOT',locks):
+            self.assertTrue(fix.upgrade(cfg,self.root)['halt_preserved'])
+            self.assertEqual(self.store.meta(),before)
+            result=fix.upgrade(cfg,self.root,apply=True,acknowledge=fix.ACK)
+            self.assertEqual(self.store.meta()['config_hash'],live.fingerprint(self.c))
+            backup=self.root/result['backup']
+            self.assertTrue(fix.upgrade(cfg,self.root,rollback_backup=backup)['rollback'])
+            fix.upgrade(cfg,self.root,apply=True,acknowledge=fix.ACK,rollback_backup=backup)
+        self.assertEqual(self.store.meta(),before)
+        for path,data in saved.items():self.assertEqual(path.read_bytes(),data)
+
+    def test_flapping_reverification_does_not_append_process_events(self):
+        session=self.start();loop=self.loop(session)
+        for _ in range(10):
+            self.broker.retries.required=True
+            self.assertEqual(loop.run(once=True),0)
+            self.assertTrue(session.authorized)
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM live_events WHERE category='PROCESS_RECOVERY_VERIFIED'").fetchone()[0],1)
 
     def test_budget_reset_requires_30_minutes_continuous_healthy_progress(self):
         session=self.start();self.ready(session);self.crash();session=self.start();self.ready(session)

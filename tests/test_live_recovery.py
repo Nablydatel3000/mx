@@ -88,6 +88,18 @@ class RetryTests(unittest.TestCase):
                 self.assertEqual(transport.call_count,2);self.assertTrue(p.required)
                 self.assertIs(broker.read.retries,p)
 
+    def test_dec15_candle_transport_503_grpc14_twice(self):
+        with patch.dict(os.environ,{'T_INVEST_TOKEN':'synthetic-only'}):
+            transport=Mock(side_effect=[FakeResponse(body,status=status) for _ in range(2)
+                for body,status in [(b'{"code":14}',503),(b'{"candles":[]}',200)]])
+            policy=self.policy();broker=Broker('12345678',transport=transport,retries=policy)
+            for _ in range(2):
+                self.assertEqual(broker.read.call('MarketDataService/GetCandles',{}),{'candles':[]})
+            self.assertEqual(transport.call_count,4);self.assertEqual(policy.generation,2)
+            self.assertTrue(policy.required)
+            self.assertEqual([a[0] for a,k in self.logs],['API_READ_RETRY','API_READ_RESPONSE_RESTORED']*2)
+            for a,k in self.logs[::2]:self.assertEqual((a[1].http_status,a[1].grpc_code),(503,14))
+
     def test_real_http_error_envelope_of_operations_incident(self):
         with patch.dict(os.environ,{'T_INVEST_TOKEN':'synthetic-only'}):
             transport=Mock(side_effect=[FakeResponse(b'{"code":13,"description":"70001"}',status=500),FakeResponse(b'{"items":[]}')])
@@ -202,6 +214,27 @@ class LoopTests(SQLiteResourceTestCase):
         self.assertEqual(loop.run(once=True),75);self.assertFalse(self.broker.posts)
         self.broker.accounts=Mock(side_effect=original)
         self.assertEqual(loop.run(once=True),0);self.broker.accounts.assert_called_once()
+
+    def test_each_recovery_stage_can_fail_temporarily_with_pending_signal(self):
+        self.signal();loop=self.make_loop()
+        with patch.object(self.engine,'step',wraps=self.engine.step) as step:
+            for owner,name,method in (
+                (self.broker,'accounts','UsersService/GetAccounts'),
+                (self.broker,'orders','OrdersService/GetOrders'),
+                (self.broker,'account','OperationsService/GetPortfolio'),
+                (self.broker,'margin','InstrumentsService/GetFuturesMargin'),
+                (self.broker,'capacity','OrdersService/GetMaxLots'),
+                (self.broker,'operations','OperationsService/GetOperationsByCursor'),
+                (loop,'history','MarketDataService/GetCandles')):
+                error=APIError('private',method=method,http_status=503,grpc_code=14,category='server_error')
+                with self.subTest(stage=name),patch.object(owner,name,side_effect=error):
+                    self.assertEqual(loop.run(once=True),75)
+                    self.assertFalse(json.loads((self.root/'health.json').read_text())['broker_state_fresh'])
+                    self.assertIsNone(self.store.meta()['halt'])
+                    self.assertEqual(self.store.orders(),[]);self.assertFalse(self.broker.posts)
+                    step.assert_not_called()
+            self.assertEqual(loop.run(once=True),0)
+            step.assert_called_once();self.assertEqual(len(self.broker.posts),1)
 
     def test_retry_during_final_status_cannot_create_durable_intent(self):
         self.signal();loop=self.make_loop();original=self.broker.call;calls=[]
@@ -333,6 +366,20 @@ class LoopTests(SQLiteResourceTestCase):
         with self.store.db() as db:detail=json.loads(db.execute('SELECT details FROM live_events ORDER BY id DESC LIMIT 1').fetchone()[0])
         self.assertEqual(detail['http_status'],401);self.assertEqual(detail['method'],'UsersService/GetAccounts')
         self.assertNotIn('private',json.dumps(detail));self.assertNotIn('private synthetic token/account/trace',output.getvalue())
+
+    def test_dec15_critical_exception_after_wait_is_attributed_before_cleanup(self):
+        cfg,credential,locks,clock,factory=self.cli_environment()
+        self.broker.accounts=Mock(side_effect=[failure(),DataError('private broker body')])
+        with patch.object(live,'ACCOUNT_LOCK_ROOT',locks),patch.object(live,'datetime',clock), \
+             patch.object(live,'Broker',side_effect=factory),patch.object(RecoveryLoop,'wait',return_value=None), \
+             contextlib.redirect_stderr(io.StringIO()) as log,contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(live.main(['run','--allow-live','--config',str(cfg),'--state',str(self.root),'--credential-file',str(credential)]),78)
+        self.assertIn('WAIT_API_RECOVERY',log.getvalue())
+        self.assertEqual(self.store.meta()['halt'],'LIVE_DATA_ERROR')
+        detail=json.loads(live.statistics(self.store)['errors'][0]['details'])
+        self.assertEqual(detail['stage'],'accounts');self.assertEqual(detail['failure_count'],1)
+        self.assertEqual(detail['exception'],'DataError')
+        self.assertNotIn('private',log.getvalue()+json.dumps(detail));self.assertFalse(self.broker.posts)
 
     def test_cleanup_cancel_uncertainty_is_critical_and_never_retried(self):
         self.signal();self.engine.step();cfg,credential,locks,clock,factory=self.cli_environment()

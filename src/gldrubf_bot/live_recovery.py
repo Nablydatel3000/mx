@@ -76,7 +76,7 @@ class RecoveryLoop:
         self.previous=None;self.last_history=None;self.history_fresh=False;self.last_ops=None
         self.recovering=True;self.failures=0;self.had_outage=False
         self.had_storage_wait=False
-        self.lifecycle=lifecycle
+        self.lifecycle=lifecycle;self.stage='startup'
 
     def required(self):
         retries=getattr(self.broker,'retries',None)
@@ -87,6 +87,7 @@ class RecoveryLoop:
         return retries.generation if retries is not None else 0
 
     def operations(self):
+        self.stage='operations'
         end=self.clock();rows=self.broker.operations(self.store.meta()['started'],end)
         self.store.snapshot('OPERATIONS',rows,end);self.last_ops=end
 
@@ -104,6 +105,7 @@ class RecoveryLoop:
 
     def barrier(self):
         from . import live
+        self.stage='ledger'
         if self.lifecycle:self.lifecycle.reconciling()
         self.check()
         # Re-run the existing full SQLite semantics and external highwater checks.
@@ -114,25 +116,39 @@ class RecoveryLoop:
         if any(r['status'] in ('UNKNOWN','SENDING') for r in self.store.orders()):
             self.engine.stop('UNKNOWN_EXECUTION_REVIEW');return 'HALTED'
         generation=self.generation()
+        self.stage='accounts'
         self.broker.accounts()
+        # A recovered response cannot make this pass clean. Avoid further
+        # expensive reads, but never interrupt order-state persistence.
+        if self.generation()!=generation and not self.store.orders(active=True):return 'WAIT_API_RECOVERY'
+        self.stage='orders_and_account'
         account=self.engine.reconcile()
         if account is None:
             self.engine.stop('POSITION_RECONCILIATION_REQUIRED');return 'HALTED'
+        if self.store.meta()['halt']:return 'HALTED'
+        if self.generation()!=generation:return 'WAIT_API_RECOVERY'
+        self.stage='margin'
         instrument=self.broker.read.instrument(live.UID);margin=self.broker.margin(instrument)
         # Re-evaluate current capital/capacity without inventing a liquidation.
         # Insufficient opening capital must still allow the existing CLOSE gate.
+        self.stage='risk_capacity'
         self.store.snapshot('RECOVERY_RISK',dict(
             long=live.risk_check(self.controls.config,account,margin,1,number(self.controls.config['max_order_fee_rub'])),
             short=live.risk_check(self.controls.config,account,margin,-1,number(self.controls.config['max_order_fee_rub'])),
             capacity_long=live.integer(self.broker.capacity(1)),capacity_short=live.integer(self.broker.capacity(-1)),
             actual_dispatch_requires_fresh_engine_checks=True),self.clock())
+        if self.generation()!=generation:return 'WAIT_API_RECOVERY'
         self.operations()
-        if not self.history(force=True):return 'WAIT_HISTORY'
+        if self.generation()!=generation:return 'WAIT_API_RECOVERY'
+        self.stage='history'
+        fresh=self.history(force=True)
+        self.stage='final_guard'
         self.check()
         if not self.controls.permitted():
             self.engine.stop('LIVE_PERMISSION_OR_KILL');return 'HALTED'
         if self.store.meta()['halt']:return 'HALTED'
         if self.generation()!=generation:return 'WAIT_API_RECOVERY'
+        if not fresh:return 'WAIT_HISTORY'
         if self.lifecycle:self.lifecycle.reconciled()
         retries=getattr(self.broker,'retries',None)
         if retries is not None:retries.required=False
@@ -144,6 +160,7 @@ class RecoveryLoop:
         return 'RECONCILED'
 
     def cycle(self):
+        self.stage='local_guard'
         self.check()
         if self.store.meta()['halt']:return 'HALTED'
         if not self.controls.permitted():return self.engine.step(False)
@@ -151,18 +168,22 @@ class RecoveryLoop:
         if self.recovering or self.required():
             event=self.barrier()
             if event!='RECONCILED':return event
-        self.history()
+        self.stage='history'
+        fresh=self.history()
+        if self.required() and not self.store.orders(active=True):return 'WAIT_API_RECOVERY'
         # Full-range authoritative refresh every five minutes; no incremental
         # cursor/checkpoint that could silently discard old broker revisions.
         if self.last_ops is None or (self.clock()-self.last_ops).total_seconds()>=300 or self.store.orders(active=True):
             self.operations()
         if self.required():return 'WAIT_API_RECOVERY'
-        event=self.engine.step(self.history_fresh)
+        self.stage='engine'
+        event=self.engine.step(fresh)
         if event=='HALTED':return event
         if self.required():return 'WAIT_API_RECOVERY'
         return event
 
     def wait(self,seconds):
+        self.stage='wait'
         remaining=seconds
         while remaining>0:
             if self.lifecycle:self.lifecycle.pulse()
@@ -184,8 +205,14 @@ class RecoveryLoop:
             if event=='WAIT_API_RECOVERY':
                 self.recovering=True;self.had_outage=True;self.history_fresh=False;self.last_history=None
                 self.failures+=1
-            waiting=self.recovering or event=='WAIT_API_RECOVERY'
-            if self.lifecycle:self.lifecycle.checkpoint(not waiting and event not in ('HALTED','WAIT_HISTORY','WAIT_PROCESS_RECOVERY'))
+            elif event in ('WAIT_HISTORY','WAIT_PROCESS_RECOVERY'):
+                # checkpoint(False) revokes process authorization. Only a new
+                # complete barrier may grant it again, including after stale data.
+                self.recovering=True;self.history_fresh=False;self.last_history=None
+                self.failures+=1
+            self.stage='checkpoint'
+            waiting=self.recovering or event=='HALTED'
+            if self.lifecycle:self.lifecycle.checkpoint(not waiting)
             if event!='WAIT_STORAGE':
                 atomic_json(self.controls.state/'health.json',dict(time=iso(self.clock()),event=event,
                     halt=self.store.meta()['halt'],position=self.store.position(),broker_state_fresh=not waiting,

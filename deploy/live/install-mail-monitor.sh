@@ -33,7 +33,7 @@ ZONE = ZoneInfo('Europe/Saratov')
 UTC = dt.timezone.utc
 
 def read_snapshot(root=LIVE):
-    with sqlite3.connect(f'{root}/live.sqlite3?mode=ro', uri=True, timeout=2) as db:
+    with sqlite3.connect((root/'live.sqlite3').resolve().as_uri()+'?mode=ro', uri=True, timeout=2) as db:
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA query_only=ON')
         db.execute('BEGIN')
